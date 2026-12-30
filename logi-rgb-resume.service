@@ -1,0 +1,10 @@
+[Unit]
+Description=logi-rgb: Beleuchtungsprofil nach Standby erneut anwenden
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logi-rgb apply --settle 2
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

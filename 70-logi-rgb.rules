@@ -1,0 +1,11 @@
+# uaccess: der angemeldete Benutzer darf logi-rgb auch ohne sudo aufrufen.
+# logi-rgb: Profil anwenden, sobald G810 / G502 (z. B. nach KVM-Umschaltung) auftaucht.
+#  046d:c331 c337        G810 Orion Spectrum
+#  046d:c332 c08b c08d   G502 Proteus Spectrum / HERO / Lightspeed (Kabel)
+#  046d:c095             G502 X PLUS (Kabel)
+#  046d:407f 4099        G502 Lightspeed / X PLUS ueber Funk-Empfaenger
+#  046d:c539 c547        Lightspeed-Empfaenger
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c331|c337|c332|c08b|c08d|c095|c539|c547", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0003:046D:407F.*|0003:046D:4099.*", TAG+="uaccess"
+ACTION=="add", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c331|c337|c332|c08b|c08d|c095|c539|c547", TAG+="systemd", ENV{SYSTEMD_WANTS}+="logi-rgb@%k.service"
+ACTION=="add", SUBSYSTEM=="hidraw", KERNELS=="0003:046D:407F.*|0003:046D:4099.*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="logi-rgb@%k.service"

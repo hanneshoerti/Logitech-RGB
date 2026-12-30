@@ -1,0 +1,58 @@
+name: CachyOS-Paket bauen
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Werkzeuge installieren
+        run: pacman -Syu --noconfirm --needed git python systemd
+
+      - uses: actions/checkout@v4
+
+      - name: Paket bauen (mit Tests)
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          su builder -c "cd '$GITHUB_WORKSPACE' && makepkg --noconfirm --cleanbuild"
+          cp logi-rgb-*-any.pkg.tar.zst logi-rgb-latest-any.pkg.tar.zst
+          ls -l *.pkg.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paket
+          path: "*.pkg.tar.zst"
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: paket
+
+      - name: Release "latest" aktualisieren
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest *.pkg.tar.zst \
+            --target "${{ github.sha }}" \
+            --title "logi-rgb (aktuell)" \
+            --notes "Installation auf CachyOS / Arch:
+
+          \`\`\`
+          curl -LO https://github.com/${{ github.repository }}/releases/download/latest/logi-rgb-latest-any.pkg.tar.zst
+          sudo pacman -U logi-rgb-latest-any.pkg.tar.zst
+          \`\`\`
+
+          Gebaut aus Commit ${{ github.sha }}."

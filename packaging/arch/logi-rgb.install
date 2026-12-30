@@ -1,0 +1,26 @@
+_hinweis() {
+    for svc in openrgb.service openrgb-server.service; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            echo ":: WARNUNG: $svc laeuft und ueberschreibt sonst das Profil."
+            echo "   Abschalten: sudo systemctl disable --now $svc"
+        fi
+    done
+    if pgrep -x openrgb >/dev/null 2>&1 || pgrep -x OpenRGB >/dev/null 2>&1; then
+        echo ":: WARNUNG: OpenRGB laeuft gerade - bitte beenden und aus dem Autostart nehmen."
+    fi
+}
+
+post_install() {
+    udevadm control --reload-rules 2>/dev/null || true
+    echo ":: logi-rgb: Profil wird jetzt angewendet ..."
+    /usr/bin/logi-rgb apply || true
+    echo ":: OpenRGB-Profil uebernehmen:  sudo logi-rgb import Hannes"
+    echo ":: Profile anzeigen:            logi-rgb import --list"
+    _hinweis
+}
+
+post_upgrade() {
+    udevadm control --reload-rules 2>/dev/null || true
+    /usr/bin/logi-rgb apply || true
+    _hinweis
+}

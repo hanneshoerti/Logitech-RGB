@@ -1,0 +1,9 @@
+[Unit]
+Description=logi-rgb: Beleuchtungsprofil auf %I anwenden
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+# kurz warten, bis das Geraet nach dem Umschalten vollstaendig bereit ist
+ExecStart=/usr/bin/logi-rgb apply --device /dev/%I --settle 1.5
+TimeoutStartSec=60

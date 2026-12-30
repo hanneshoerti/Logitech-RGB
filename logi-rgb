@@ -1,0 +1,1369 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+logi-rgb - minimaler Beleuchtungs-Setzer fuer Logitech G810 Orion Spectrum
+und Logitech G502 (Proteus Spectrum / HERO / Lightspeed / X).
+
+Kein OpenRGB, keine Abhaengigkeiten: nur Python 3 Standardbibliothek und
+/dev/hidraw*. Gedacht fuer den Aufruf per udev beim Einstecken
+(z. B. nach dem Umschalten am KVM-Switch).
+
+Protokoll-Grundlage:
+  * G810: HID++ 2.0, Feature 0x8070 (Color LED Effects, Zonen Tasten/Logo)
+    und 0x8080 (Per-Key-Lighting) - Paketaufbau wie im frueheren
+    OpenRGB-Treiber LogitechG810Controller (bis Aug. 2026) und g810-led.
+  * G502: HID++ 2.0, Feature 0x8070 bzw. 0x8071 (SetZoneEffect),
+    wie OpenRGB LogitechProtocolCommon und libratbag.
+
+Lizenz: GPL-2.0-or-later (Protokollwissen aus OpenRGB/g810-led/libratbag).
+"""
+
+import argparse
+import configparser
+import errno
+import fcntl
+import glob
+import os
+import select
+import sys
+import time
+
+VERSION = "1.1.0"
+
+LOGITECH_VID = 0x046D
+
+# Unterstuetzte Geraete (Product-IDs)
+KEYBOARD_PIDS = {
+    0xC331: "Logitech G810 Orion Spectrum",
+    0xC337: "Logitech G810 Orion Spectrum",
+}
+MOUSE_PIDS = {
+    0xC332: "Logitech G502 Proteus Spectrum",
+    0xC08B: "Logitech G502 HERO",
+    0xC08D: "Logitech G502 Lightspeed (Kabel)",
+    0xC095: "Logitech G502 X PLUS (Kabel)",
+    0x407F: "Logitech G502 Lightspeed (Funk)",
+    0x4099: "Logitech G502 X PLUS (Funk)",
+}
+RECEIVER_PIDS = {
+    0xC539: "Logitech Lightspeed-Empfaenger",
+    0xC547: "Logitech Lightspeed-Empfaenger",
+}
+
+REPORT_SHORT, REPORT_LONG, REPORT_VERY_LONG = 0x10, 0x11, 0x12
+REPORT_LEN = {REPORT_SHORT: 7, REPORT_LONG: 20, REPORT_VERY_LONG: 64}
+DEV_DIRECT = 0xFF
+SW_ID = 0x0D  # Software-ID im unteren Nibble (wie der alte OpenRGB-Treiber)
+
+FEAT_ROOT = 0x0000
+FEAT_DEVICE_NAME = 0x0005
+FEAT_COLOR_LED_EFFECTS = 0x8070
+FEAT_RGB_EFFECTS = 0x8071
+FEAT_PER_KEY = 0x8080
+
+EFFECT_OFF, EFFECT_STATIC, EFFECT_CYCLE, EFFECT_BREATHING = 0x0000, 0x0001, 0x0003, 0x000A
+EFFECT_BY_NAME = {"off": EFFECT_OFF, "static": EFFECT_STATIC,
+                  "cycle": EFFECT_CYCLE, "breathing": EFFECT_BREATHING}
+
+# Bekannte Werte der G810, falls die Abfrage fehlschlaegt (alter OpenRGB-Treiber)
+G810_FALLBACK_IDX_8070 = 0x0D
+G810_FALLBACK_IDX_8080 = 0x0C
+G810_FALLBACK_EFFECT_INDEX = {EFFECT_OFF: 0, EFFECT_STATIC: 1, EFFECT_BREATHING: 2, EFFECT_CYCLE: 3}
+G810_ZONE_KEYS, G810_ZONE_LOGO = 0x00, 0x01
+
+# Per-Key-Gruppen (0x8080) der G810
+GRP_KEYS, GRP_MEDIA, GRP_LOGO, GRP_IND = 0x01, 0x02, 0x10, 0x40
+
+VERBOSE = False
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def debug(msg):
+    if VERBOSE:
+        print("  [debug] " + msg, flush=True)
+
+
+def hexdump(data):
+    return " ".join("%02X" % b for b in data)
+
+
+# ---------------------------------------------------------------------------
+# Tastennamen der G810
+# ---------------------------------------------------------------------------
+
+def _build_keymap():
+    k = {}
+    for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        k[ch] = (GRP_KEYS, 0x04 + i)
+    for i, ch in enumerate("1234567890"):
+        k[ch] = (GRP_KEYS, 0x1E + i)
+    for i in range(12):
+        k["f%d" % (i + 1)] = (GRP_KEYS, 0x3A + i)
+    for i in range(9):
+        k["kp%d" % (i + 1)] = (GRP_KEYS, 0x59 + i)
+    named = {
+        "enter": 0x28, "esc": 0x29, "backspace": 0x2A, "tab": 0x2B, "space": 0x2C,
+        "minus": 0x2D, "equal": 0x2E, "lbracket": 0x2F, "rbracket": 0x30,
+        "backslash": 0x31, "hash": 0x32, "semicolon": 0x33, "quote": 0x34,
+        "grave": 0x35, "comma": 0x36, "period": 0x37, "slash": 0x38,
+        "capslock": 0x39, "printscreen": 0x46, "scrolllock": 0x47, "pause": 0x48,
+        "insert": 0x49, "home": 0x4A, "pageup": 0x4B, "delete": 0x4C, "end": 0x4D,
+        "pagedown": 0x4E, "right": 0x4F, "left": 0x50, "down": 0x51, "up": 0x52,
+        "numlock": 0x53, "kp_divide": 0x54, "kp_multiply": 0x55, "kp_minus": 0x56,
+        "kp_plus": 0x57, "kp_enter": 0x58, "kp0": 0x62, "kp_period": 0x63,
+        "iso_backslash": 0x64, "menu": 0x65,
+        "lctrl": 0xE0, "lshift": 0xE1, "lalt": 0xE2, "lwin": 0xE3,
+        "rctrl": 0xE4, "rshift": 0xE5, "ralt": 0xE6, "rwin": 0xE7,
+    }
+    for name, code in named.items():
+        k[name] = (GRP_KEYS, code)
+    for name, code in {"next": 0xB5, "prev": 0xB6, "stop": 0xB7,
+                       "playpause": 0xCD, "mute": 0xE2}.items():
+        k[name] = (GRP_MEDIA, code)
+    k["logo"] = (GRP_LOGO, 0x01)
+    for name, code in {"backlight": 1, "gamemode": 2, "caps_led": 3,
+                       "scroll_led": 4, "num_led": 5}.items():
+        k[name] = (GRP_IND, code)
+    return k
+
+
+KEYMAP = _build_keymap()
+
+# Deutsche Beschriftung -> Position (nur wenn layout = de)
+DE_ALIASES = {
+    "y": "z", "z": "y",
+    "ss": "minus", "ß": "minus", "akut": "equal", "´": "equal",
+    "ue": "lbracket", "ü": "lbracket", "plus": "rbracket", "+": "rbracket",
+    "#": "hash", "oe": "semicolon", "ö": "semicolon", "ae": "quote", "ä": "quote",
+    "zirkumflex": "grave", "^": "grave", "-": "slash", "<": "iso_backslash",
+    "altgr": "ralt", "strg": "lctrl", "entf": "delete", "einfg": "insert",
+    "pos1": "home", "druck": "printscreen", "rollen": "scrolllock",
+    "bildauf": "pageup", "bildab": "pagedown",
+}
+
+KEY_GROUPS = {
+    "wasd": ["w", "a", "s", "d"],
+    "arrows": ["up", "down", "left", "right"],
+    "fkeys": ["f%d" % i for i in range(1, 13)],
+    "numbers": list("1234567890"),
+    "letters": list("abcdefghijklmnopqrstuvwxyz"),
+    "numpad": ["numlock", "kp_divide", "kp_multiply", "kp_minus", "kp_plus",
+               "kp_enter", "kp_period"] + ["kp%d" % i for i in range(10)],
+    "modifiers": ["lctrl", "lshift", "lalt", "lwin", "rctrl", "rshift", "ralt", "rwin"],
+    "navigation": ["insert", "home", "pageup", "delete", "end", "pagedown"],
+    "media": ["next", "prev", "stop", "playpause", "mute"],
+    "indicators": ["backlight", "gamemode", "caps_led", "scroll_led", "num_led"],
+}
+
+
+def resolve_keys(name, layout):
+    """Liefert Liste von (gruppe, code) fuer einen Tasten- oder Gruppennamen."""
+    n = name.strip().lower()
+    if n in KEY_GROUPS:
+        out = []
+        for member in KEY_GROUPS[n]:
+            # Gruppen beziehen sich auf Positionen, nicht auf Beschriftungen
+            out.append(KEYMAP[member])
+        return out
+    if layout == "de" and n in DE_ALIASES:
+        n = DE_ALIASES[n]
+    if n in KEYMAP:
+        return [KEYMAP[n]]
+    raise ValueError("Unbekannte Taste oder Gruppe: '%s'" % name)
+
+
+# ---------------------------------------------------------------------------
+# Konfiguration
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONFIG_PATHS = ["/etc/logi-rgb.conf"]
+
+
+def parse_color(text):
+    t = text.strip().lstrip("#").lower()
+    if len(t) != 6:
+        raise ValueError("Farbe muss RRGGBB sein, nicht '%s'" % text)
+    v = int(t, 16)
+    return ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+
+
+class Profile(object):
+    def __init__(self):
+        self.kb_enabled = True
+        self.kb_effect = "static"
+        self.kb_color = (0, 160, 255)
+        self.kb_logo = None
+        self.kb_speed = 3000
+        self.kb_layout = "de"
+        self.kb_startup = "color"
+        self.kb_keys = []  # Liste (name, farbe)
+        self.ms_enabled = True
+        self.ms_effect = "static"
+        self.ms_color = (0, 160, 255)
+        self.ms_logo = None
+        self.ms_speed = 3000
+        self.ms_brightness = 100
+
+
+def load_profile(path):
+    p = Profile()
+    if path is None:
+        for cand in DEFAULT_CONFIG_PATHS:
+            if os.path.exists(cand):
+                path = cand
+                break
+    if path is None:
+        debug("Keine Konfigurationsdatei gefunden, nutze Standardwerte")
+        return p
+    cp = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+    cp.optionxform = str  # Tastennamen nicht umwandeln
+    with open(path, encoding="utf-8") as f:
+        cp.read_file(f)
+    debug("Konfiguration: " + path)
+
+    def eff(value):
+        v = value.strip().lower()
+        if v not in EFFECT_BY_NAME:
+            raise ValueError("Unbekannter Effekt '%s' (erlaubt: %s)" % (value, ", ".join(EFFECT_BY_NAME)))
+        return v
+
+    if cp.has_section("keyboard"):
+        s = cp["keyboard"]
+        p.kb_enabled = s.getboolean("enabled", True)
+        p.kb_effect = eff(s.get("effect", p.kb_effect))
+        p.kb_color = parse_color(s.get("color", "00a0ff"))
+        p.kb_logo = parse_color(s["logo"]) if s.get("logo") else None
+        p.kb_speed = s.getint("speed", p.kb_speed)
+        p.kb_layout = s.get("layout", p.kb_layout).strip().lower()
+        p.kb_startup = s.get("startup", p.kb_startup).strip().lower()
+    if cp.has_section("keyboard.keys"):
+        for name, value in cp["keyboard.keys"].items():
+            color = parse_color(value)
+            resolve_keys(name, p.kb_layout)  # validiert frueh
+            p.kb_keys.append((name, color))
+    if cp.has_section("mouse"):
+        s = cp["mouse"]
+        p.ms_enabled = s.getboolean("enabled", True)
+        p.ms_effect = eff(s.get("effect", p.ms_effect))
+        p.ms_color = parse_color(s.get("color", "00a0ff"))
+        p.ms_logo = parse_color(s["logo"]) if s.get("logo") else None
+        p.ms_speed = s.getint("speed", p.ms_speed)
+        p.ms_brightness = max(1, min(100, s.getint("brightness", p.ms_brightness)))
+    return p
+
+
+# ---------------------------------------------------------------------------
+# hidraw-Zugriff
+# ---------------------------------------------------------------------------
+
+class HidrawTransport(object):
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+
+    def write(self, data):
+        os.write(self.fd, bytes(data))
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return None
+        try:
+            return os.read(self.fd, 64)
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return None
+            raise
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+class HidppError(Exception):
+    pass
+
+
+class HidppTimeout(HidppError):
+    pass
+
+
+HIDPP20_ERRORS = {
+    1: "UNKNOWN", 2: "INVALID_ARGUMENT", 3: "OUT_OF_RANGE", 4: "HW_ERROR",
+    5: "LOGITECH_INTERNAL", 6: "INVALID_FEATURE_INDEX", 7: "INVALID_FUNCTION_ID",
+    8: "BUSY", 9: "UNSUPPORTED",
+}
+
+
+class Hidpp(object):
+    """HID++ 2.0 Anfrage/Antwort ueber einen hidraw-Knoten."""
+
+    def __init__(self, transport, dev_index=DEV_DIRECT, timeout=0.5):
+        self.t = transport
+        self.idx = dev_index
+        self.timeout = timeout
+        self._features = {}
+
+    def request(self, feat_index, function, params=b"", report=REPORT_LONG, retries=2):
+        length = REPORT_LEN[report]
+        pkt = bytearray(length)
+        pkt[0] = report
+        pkt[1] = self.idx
+        pkt[2] = feat_index
+        pkt[3] = ((function & 0x0F) << 4) | SW_ID
+        params = bytes(params)[: length - 4]
+        pkt[4: 4 + len(params)] = params
+        last_err = None
+        for attempt in range(retries + 1):
+            debug("-> " + hexdump(pkt))
+            self.t.write(pkt)
+            try:
+                return self._wait(pkt)
+            except HidppTimeout as e:
+                last_err = e
+                debug("Timeout (Versuch %d)" % (attempt + 1))
+            except HidppError as e:
+                if "BUSY" in str(e) and attempt < retries:
+                    time.sleep(0.05)
+                    last_err = e
+                    continue
+                raise
+        raise last_err
+
+    def _wait(self, pkt):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HidppTimeout("keine Antwort auf %s" % hexdump(pkt[:4]))
+            resp = self.t.read(remaining)
+            if not resp:
+                continue
+            resp = bytes(resp)
+            if len(resp) < 4 or resp[0] not in (REPORT_SHORT, REPORT_LONG, REPORT_VERY_LONG):
+                continue
+            debug("<- " + hexdump(resp[:20]))
+            if resp[1] != pkt[1]:
+                continue
+            # HID++ 2.0 Fehler: [rid, idx, 0xFF, feat_idx, fn|sw, code]
+            if resp[2] == 0xFF and len(resp) >= 6 and resp[3] == pkt[2] and resp[4] == pkt[3]:
+                code = resp[5]
+                raise HidppError("HID++-Fehler %s" % HIDPP20_ERRORS.get(code, "0x%02X" % code))
+            # HID++ 1.0 Fehler (z. B. kein Geraet an diesem Empfaenger-Slot)
+            if resp[2] == 0x8F and len(resp) >= 4 and resp[3] == pkt[2]:
+                raise HidppError("HID++ 1.0-Fehler (Geraet nicht erreichbar)")
+            if resp[2] == pkt[2] and resp[3] == pkt[3]:
+                return resp[4:]
+
+    def feature_index(self, feature_id):
+        if feature_id in self._features:
+            return self._features[feature_id]
+        r = self.request(0x00, 0x0, bytes([feature_id >> 8, feature_id & 0xFF]))
+        idx = r[0]
+        self._features[feature_id] = idx
+        return idx
+
+    def ping(self):
+        try:
+            self.request(0x00, 0x1, b"\x00\x00\xAA", retries=0)
+            return True
+        except HidppError:
+            return False
+
+    def device_name(self):
+        try:
+            idx = self.feature_index(FEAT_DEVICE_NAME)
+            if not idx:
+                return None
+            n = self.request(idx, 0x0)[0]
+            name = b""
+            while len(name) < n:
+                chunk = self.request(idx, 0x1, bytes([len(name)]))
+                name += bytes(chunk[: n - len(name)])
+            return name.decode("utf-8", "replace").strip("\x00 ")
+        except HidppError:
+            return None
+
+
+# ---------------------------------------------------------------------------
+# Zonen-Effekte (0x8070 / 0x8071)
+# ---------------------------------------------------------------------------
+
+def effect_params(effect_id, color, period_ms, brightness):
+    """10 Byte Effekt-Parameter nach Zone und Effekt-Index (0x8070 SetZoneEffect)."""
+    r, g, b = color
+    p = bytearray(10)
+    period_ms = max(100, min(65535, int(period_ms)))
+    intensity = 0 if brightness >= 100 else brightness  # 0 = 100 %
+    if effect_id == EFFECT_STATIC:
+        p[0:3] = bytes([r, g, b])
+    elif effect_id == EFFECT_BREATHING:
+        p[0:3] = bytes([r, g, b])
+        p[3], p[4] = period_ms >> 8, period_ms & 0xFF
+        p[6] = intensity if intensity else 0x64
+    elif effect_id == EFFECT_CYCLE:
+        p[5], p[6] = period_ms >> 8, period_ms & 0xFF
+        p[7] = intensity if intensity else 0x64
+    return bytes(p)
+
+
+class ZoneLighting(object):
+    """Zugriff auf Feature 0x8070 (oder 0x8071) mit Effekt-Erkennung."""
+
+    def __init__(self, hidpp, feat_index, feature_id, fallback_effects=None):
+        self.h = hidpp
+        self.fi = feat_index
+        self.fid = feature_id
+        self.fallback = fallback_effects
+        self.zones = []  # Liste (zone_index, location, {effect_id: effect_index})
+
+    def discover(self):
+        try:
+            if self.fid == FEAT_COLOR_LED_EFFECTS:
+                count = self.h.request(self.fi, 0x0)[0]
+                for z in range(count):
+                    info = self.h.request(self.fi, 0x1, bytes([z]))
+                    location = (info[1] << 8) | info[2]
+                    n_eff = info[3]
+                    effects = {}
+                    for e in range(n_eff):
+                        ei = self.h.request(self.fi, 0x2, bytes([z, e]))
+                        eid = (ei[2] << 8) | ei[3]
+                        effects.setdefault(eid, e)
+                    self.zones.append((z, location, effects))
+            else:  # 0x8071
+                info = self.h.request(self.fi, 0x0, b"\xFF\xFF\x00\x00\x00")
+                count = (info[1] << 8) | info[2]
+                for z in range(count):
+                    zi = self.h.request(self.fi, 0x0, bytes([z, 0xFF, 0x00]))
+                    location = (zi[2] << 8) | zi[3]
+                    n_eff = zi[4]
+                    effects = {}
+                    for e in range(n_eff):
+                        ei = self.h.request(self.fi, 0x0, bytes([z, e]))
+                        eid = (ei[2] << 8) | ei[3]
+                        effects.setdefault(eid, e)
+                    self.zones.append((z, location, effects))
+        except HidppError as e:
+            debug("Zonen-Abfrage fehlgeschlagen: %s" % e)
+            self.zones = []
+        if not self.zones and self.fallback:
+            debug("nutze bekannte Zonen-Belegung")
+            self.zones = [(z, loc, dict(self.fallback)) for z, loc in self.fallback_zones]
+        for z, loc, eff in self.zones:
+            debug("Zone %d Ort 0x%04X Effekte %s" % (z, loc, {"%04X" % k: v for k, v in eff.items()}))
+        return self.zones
+
+    fallback_zones = [(G810_ZONE_KEYS, 0x0001), (G810_ZONE_LOGO, 0x0002)]
+
+    def set_zone(self, zone, effects, effect_id, color, period_ms, brightness, persist=False):
+        if effect_id not in effects and self.fallback and effect_id in self.fallback:
+            debug("Zone %d: Effekt 0x%04X nicht gemeldet, nutze bekannte Belegung" % (zone, effect_id))
+            effects = self.fallback
+        if effect_id not in effects:
+            # Ohne "aus"-Effekt: schwarz statisch
+            if effect_id == EFFECT_OFF and EFFECT_STATIC in effects:
+                effect_id, color = EFFECT_STATIC, (0, 0, 0)
+            else:
+                raise HidppError("Zone %d kann Effekt 0x%04X nicht" % (zone, effect_id))
+        params = bytearray(14)
+        params[0] = zone
+        params[1] = effects[effect_id]
+        params[2:12] = effect_params(effect_id, color, period_ms, brightness)
+        if self.fid == FEAT_COLOR_LED_EFFECTS:
+            params[12] = 0x01 if persist else 0x00  # 1 = auch in den Flash schreiben
+        else:
+            params[12] = 0x01  # 0x8071: Persistenz-/Power-Bits wie OpenRGB
+        fn = 0x3 if self.fid == FEAT_COLOR_LED_EFFECTS else 0x1
+        self.h.request(self.fi, fn, bytes(params))
+
+
+# ---------------------------------------------------------------------------
+# Geraete
+# ---------------------------------------------------------------------------
+
+class G810(object):
+    def __init__(self, hidpp, name):
+        self.h = hidpp
+        self.name = name
+
+    def apply(self, prof, persist=False):
+        h = self.h
+        try:
+            i8070 = h.feature_index(FEAT_COLOR_LED_EFFECTS) or G810_FALLBACK_IDX_8070
+        except HidppError:
+            i8070 = G810_FALLBACK_IDX_8070
+        try:
+            i8080 = h.feature_index(FEAT_PER_KEY) or G810_FALLBACK_IDX_8080
+        except HidppError:
+            i8080 = G810_FALLBACK_IDX_8080
+        debug("G810: 0x8070 @ 0x%02X, 0x8080 @ 0x%02X" % (i8070, i8080))
+
+        zl = ZoneLighting(h, i8070, FEAT_COLOR_LED_EFFECTS, G810_FALLBACK_EFFECT_INDEX)
+        zones = zl.discover()
+        effect_id = EFFECT_BY_NAME[prof.kb_effect]
+        logo = prof.kb_logo or prof.kb_color
+        for z, loc, effects in zones:
+            color = logo if z == G810_ZONE_LOGO else prof.kb_color
+            zl.set_zone(z, effects, effect_id, color, prof.kb_speed, 100, persist)
+
+        # Anzeigen, Medientasten und Einzeltasten nur per Per-Key moeglich
+        if prof.kb_effect in ("static", "off"):
+            base = prof.kb_color if prof.kb_effect == "static" else (0, 0, 0)
+            frame = {}
+            for _name, (grp, code) in KEYMAP.items():
+                frame[(grp, code)] = base
+            frame[(GRP_LOGO, 0x01)] = logo if prof.kb_effect == "static" else (0, 0, 0)
+            for name, color in prof.kb_keys:
+                for key in resolve_keys(name, prof.kb_layout):
+                    frame[key] = color
+            self._send_frame(i8080, frame)
+
+        if persist and prof.kb_startup in ("color", "wave"):
+            mode = 0x02 if prof.kb_startup == "color" else 0x01
+            try:
+                h.request(i8070, 0x5, bytes([0x00, 0x01, mode]))
+            except HidppError as e:
+                log("  Hinweis: Startmodus nicht gesetzt (%s)" % e)
+
+    def _send_frame(self, i8080, frame):
+        by_group = {}
+        for (grp, code), color in frame.items():
+            by_group.setdefault(grp, []).append((code, color))
+        for grp in sorted(by_group):
+            keys = sorted(by_group[grp])
+            for start in range(0, len(keys), 14):
+                chunk = keys[start: start + 14]
+                params = bytearray(60)
+                params[1] = grp
+                params[3] = len(chunk)
+                for n, (code, (r, g, b)) in enumerate(chunk):
+                    params[4 + n * 4: 8 + n * 4] = bytes([code, r, g, b])
+                # Stop-and-wait: jede Schreibaktion wird bestaetigt
+                self.h.request(i8080, 0x3, bytes(params), report=REPORT_VERY_LONG)
+        self.h.request(i8080, 0x5)  # Commit
+
+
+class G502(object):
+    def __init__(self, hidpp, name):
+        self.h = hidpp
+        self.name = name
+
+    def apply(self, prof, persist=False):
+        h = self.h
+        fid, fi = None, 0
+        for cand in (FEAT_COLOR_LED_EFFECTS, FEAT_RGB_EFFECTS):
+            try:
+                fi = h.feature_index(cand)
+            except HidppError:
+                fi = 0
+            if fi:
+                fid = cand
+                break
+        if not fid:
+            raise HidppError("Maus meldet keine RGB-Funktion (0x8070/0x8071)")
+        debug("G502: Feature 0x%04X @ 0x%02X" % (fid, fi))
+
+        if fid == FEAT_COLOR_LED_EFFECTS:
+            # Software-Steuerung abgeben, damit die Effekte der Maus gelten
+            try:
+                h.request(fi, 0x8, b"\x00\x00")
+            except HidppError as e:
+                debug("SetSWControl: %s" % e)
+        else:
+            try:
+                h.request(fi, 0x5, b"\x01\x03\x05")
+            except HidppError as e:
+                debug("8071 Control: %s" % e)
+
+        zl = ZoneLighting(h, fi, fid)
+        zones = zl.discover()
+        if not zones:
+            raise HidppError("keine Leuchtzonen gefunden")
+        effect_id = EFFECT_BY_NAME[prof.ms_effect]
+        logo = prof.ms_logo or prof.ms_color
+        for z, loc, effects in zones:
+            color = logo if loc == 0x0002 else prof.ms_color
+            zl.set_zone(z, effects, effect_id, color, prof.ms_speed, prof.ms_brightness, persist)
+
+
+# ---------------------------------------------------------------------------
+# Geraeteerkennung ueber sysfs
+# ---------------------------------------------------------------------------
+
+SYSFS_HIDRAW = "/sys/class/hidraw"
+
+
+def parse_report_descriptor(desc):
+    """Liefert Menge der Report-IDs und Menge der Usage-Pages."""
+    ids, pages = set(), set()
+    i = 0
+    while i < len(desc):
+        b = desc[i]
+        if b == 0xFE:  # long item
+            if i + 1 >= len(desc):
+                break
+            i += 3 + desc[i + 1]
+            continue
+        size = (0, 1, 2, 4)[b & 0x03]
+        tag_type = b & 0xFC
+        data = desc[i + 1: i + 1 + size]
+        val = int.from_bytes(data, "little") if data else 0
+        if tag_type == 0x84:  # Report ID
+            ids.add(val)
+        elif tag_type == 0x04:  # Usage Page
+            pages.add(val)
+        i += 1 + size
+    return ids, pages
+
+
+class Candidate(object):
+    def __init__(self, node, pid, ids, pages, phys):
+        self.node = node
+        self.pid = pid
+        self.ids = ids
+        self.pages = pages
+        self.phys = phys
+
+    @property
+    def kind(self):
+        if self.pid in KEYBOARD_PIDS:
+            return "keyboard"
+        if self.pid in MOUSE_PIDS:
+            return "mouse"
+        if self.pid in RECEIVER_PIDS:
+            return "receiver"
+        return None
+
+
+def find_candidates(sysfs=SYSFS_HIDRAW, only=None):
+    out = []
+    for path in sorted(glob.glob(os.path.join(sysfs, "hidraw*"))):
+        node = os.path.basename(path)
+        if only and node != os.path.basename(only):
+            continue
+        devdir = os.path.join(path, "device")
+        try:
+            with open(os.path.join(devdir, "uevent")) as f:
+                uevent = dict(l.strip().split("=", 1) for l in f if "=" in l)
+            with open(os.path.join(devdir, "report_descriptor"), "rb") as f:
+                desc = f.read()
+        except OSError:
+            continue
+        hid_id = uevent.get("HID_ID", "")
+        try:
+            _bus, vid, pid = [int(x, 16) for x in hid_id.split(":")]
+        except ValueError:
+            continue
+        if vid != LOGITECH_VID:
+            continue
+        ids, pages = parse_report_descriptor(desc)
+        if REPORT_LONG not in ids:
+            continue  # kein HID++-Kanal (z. B. normale Tastatur-Schnittstelle)
+        c = Candidate("/dev/" + node, pid, ids, pages, uevent.get("HID_PHYS", ""))
+        if c.kind:
+            out.append(c)
+    return out
+
+
+def open_devices(cand, transport_factory=HidrawTransport):
+    """Liefert Liste von (geraet, transport)."""
+    t = transport_factory(cand.node)
+    found = []
+    if cand.kind in ("keyboard", "mouse"):
+        h = Hidpp(t)
+        name = h.device_name() or KEYBOARD_PIDS.get(cand.pid) or MOUSE_PIDS.get(cand.pid)
+        found.append(G810(h, name) if cand.kind == "keyboard" else G502(h, name))
+    else:  # Empfaenger: Slots 1-6 abklappern
+        for idx in range(1, 7):
+            h = Hidpp(t, dev_index=idx, timeout=0.3)
+            if not h.ping():
+                continue
+            name = h.device_name() or ""
+            if "G502" in name.upper():
+                found.append(G502(h, name))
+    return found, t
+
+
+# ---------------------------------------------------------------------------
+# Kommandos
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Import eines OpenRGB-Profils (OpenRGB 1.x, profiles/<Name>.json)
+# ---------------------------------------------------------------------------
+
+# LED-Namen, wie OpenRGB sie fuer die G810 speichert -> (Gruppe, Code)
+OPENRGB_LED_NAMES = {
+    'Key: A': (0x01, 0x04),
+    'Key: B': (0x01, 0x05),
+    'Key: C': (0x01, 0x06),
+    'Key: D': (0x01, 0x07),
+    'Key: E': (0x01, 0x08),
+    'Key: F': (0x01, 0x09),
+    'Key: G': (0x01, 0x0A),
+    'Key: H': (0x01, 0x0B),
+    'Key: I': (0x01, 0x0C),
+    'Key: J': (0x01, 0x0D),
+    'Key: K': (0x01, 0x0E),
+    'Key: L': (0x01, 0x0F),
+    'Key: M': (0x01, 0x10),
+    'Key: N': (0x01, 0x11),
+    'Key: O': (0x01, 0x12),
+    'Key: P': (0x01, 0x13),
+    'Key: Q': (0x01, 0x14),
+    'Key: R': (0x01, 0x15),
+    'Key: S': (0x01, 0x16),
+    'Key: T': (0x01, 0x17),
+    'Key: U': (0x01, 0x18),
+    'Key: V': (0x01, 0x19),
+    'Key: W': (0x01, 0x1A),
+    'Key: X': (0x01, 0x1B),
+    'Key: Y': (0x01, 0x1C),
+    'Key: Z': (0x01, 0x1D),
+    'Key: 1': (0x01, 0x1E),
+    'Key: 2': (0x01, 0x1F),
+    'Key: 3': (0x01, 0x20),
+    'Key: 4': (0x01, 0x21),
+    'Key: 5': (0x01, 0x22),
+    'Key: 6': (0x01, 0x23),
+    'Key: 7': (0x01, 0x24),
+    'Key: 8': (0x01, 0x25),
+    'Key: 9': (0x01, 0x26),
+    'Key: 0': (0x01, 0x27),
+    'Key: Enter': (0x01, 0x28),
+    'Key: Escape': (0x01, 0x29),
+    'Key: Backspace': (0x01, 0x2A),
+    'Key: Tab': (0x01, 0x2B),
+    'Key: Space': (0x01, 0x2C),
+    'Key: -': (0x01, 0x2D),
+    'Key: =': (0x01, 0x2E),
+    'Key: [': (0x01, 0x2F),
+    'Key: ]': (0x01, 0x30),
+    'Key: \\ (ANSI)': (0x01, 0x31),
+    'Key: #': (0x01, 0x32),
+    'Key: ;': (0x01, 0x33),
+    "Key: '": (0x01, 0x34),
+    'Key: `': (0x01, 0x35),
+    'Key: ,': (0x01, 0x36),
+    'Key: .': (0x01, 0x37),
+    'Key: /': (0x01, 0x38),
+    'Key: Caps Lock': (0x01, 0x39),
+    'Key: F1': (0x01, 0x3A),
+    'Key: F2': (0x01, 0x3B),
+    'Key: F3': (0x01, 0x3C),
+    'Key: F4': (0x01, 0x3D),
+    'Key: F5': (0x01, 0x3E),
+    'Key: F6': (0x01, 0x3F),
+    'Key: F7': (0x01, 0x40),
+    'Key: F8': (0x01, 0x41),
+    'Key: F9': (0x01, 0x42),
+    'Key: F10': (0x01, 0x43),
+    'Key: F11': (0x01, 0x44),
+    'Key: F12': (0x01, 0x45),
+    'Key: Print Screen': (0x01, 0x46),
+    'Key: Scroll Lock': (0x01, 0x47),
+    'Key: Pause/Break': (0x01, 0x48),
+    'Key: Insert': (0x01, 0x49),
+    'Key: Home': (0x01, 0x4A),
+    'Key: Page Up': (0x01, 0x4B),
+    'Key: Delete': (0x01, 0x4C),
+    'Key: End': (0x01, 0x4D),
+    'Key: Page Down': (0x01, 0x4E),
+    'Key: Right Arrow': (0x01, 0x4F),
+    'Key: Left Arrow': (0x01, 0x50),
+    'Key: Down Arrow': (0x01, 0x51),
+    'Key: Up Arrow': (0x01, 0x52),
+    'Key: Num Lock': (0x01, 0x53),
+    'Key: Number Pad /': (0x01, 0x54),
+    'Key: Number Pad *': (0x01, 0x55),
+    'Key: Number Pad -': (0x01, 0x56),
+    'Key: Number Pad +': (0x01, 0x57),
+    'Key: Number Pad Enter': (0x01, 0x58),
+    'Key: Number Pad 1': (0x01, 0x59),
+    'Key: Number Pad 2': (0x01, 0x5A),
+    'Key: Number Pad 3': (0x01, 0x5B),
+    'Key: Number Pad 4': (0x01, 0x5C),
+    'Key: Number Pad 5': (0x01, 0x5D),
+    'Key: Number Pad 6': (0x01, 0x5E),
+    'Key: Number Pad 7': (0x01, 0x5F),
+    'Key: Number Pad 8': (0x01, 0x60),
+    'Key: Number Pad 9': (0x01, 0x61),
+    'Key: Number Pad 0': (0x01, 0x62),
+    'Key: Number Pad .': (0x01, 0x63),
+    'Key: \\ (ISO)': (0x01, 0x64),
+    'Key: Menu': (0x01, 0x65),
+    'Key: Left Control': (0x01, 0xE0),
+    'Key: Left Shift': (0x01, 0xE1),
+    'Key: Left Alt': (0x01, 0xE2),
+    'Key: Left Windows': (0x01, 0xE3),
+    'Key: Right Control': (0x01, 0xE4),
+    'Key: Right Shift': (0x01, 0xE5),
+    'Key: Right Alt': (0x01, 0xE6),
+    'Key: Right Windows': (0x01, 0xE7),
+    'Key: Media Next': (0x02, 0xB5),
+    'Key: Media Previous': (0x02, 0xB6),
+    'Key: Media Stop': (0x02, 0xB7),
+    'Key: Media Play/Pause': (0x02, 0xCD),
+    'Key: Media Mute': (0x02, 0xE2),
+    'Logo': (0x10, 0x01),
+    'Lighting': (0x40, 0x01),
+    'Game Mode': (0x40, 0x02),
+    'Caps Lock Indicator': (0x40, 0x03),
+    'Scroll Lock Indicator': (0x40, 0x04),
+    'Num Lock Indicator': (0x40, 0x05),
+    'Key: Enter (ISO)': (0x01, 0x28),
+    'Key: \\': (0x01, 0x31),
+}
+DEFAULT_MARKER = "logi-rgb-standardkonfiguration"
+MODE_COLORS_MODE_SPECIFIC = 2
+
+
+def _reverse_keymap():
+    rev = {}
+    for name, key in KEYMAP.items():
+        rev.setdefault(key, name)
+    return rev
+
+
+KEYMAP_REVERSE = _reverse_keymap()
+
+
+def openrgb_config_dirs():
+    homes = []
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        homes.append(os.path.expanduser("~" + sudo_user))
+    homes.append(os.path.expanduser("~"))
+    homes += sorted(glob.glob("/home/*")) + ["/root"]
+    dirs = []
+    for h in homes:
+        for sub in (".config/OpenRGB", ".var/app/org.openrgb.OpenRGB/config/OpenRGB"):
+            d = os.path.join(h, sub)
+            if os.path.isdir(d) and d not in dirs:
+                dirs.append(d)
+    for d in ("/etc/openrgb", "/var/lib/openrgb"):
+        if os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def find_openrgb_profiles(dirs):
+    """Liste von dict(name, path, kind, mtime)."""
+    import json
+    found = []
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, "profiles", "*.json"))):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                name = data.get("profile_name") or os.path.splitext(os.path.basename(path))[0]
+            except (OSError, ValueError, AttributeError):
+                continue
+            found.append({"name": name, "path": path, "kind": "json", "mtime": os.path.getmtime(path)})
+        for path in sorted(glob.glob(os.path.join(d, "*.orp")) + glob.glob(os.path.join(d, "*.orp.bak"))):
+            name = os.path.basename(path).split(".orp")[0]
+            found.append({"name": name, "path": path, "kind": "orp", "mtime": os.path.getmtime(path)})
+    return found
+
+
+def find_autoload_profile(dirs):
+    import json
+    for d in dirs:
+        try:
+            with open(os.path.join(d, "OpenRGB.json"), encoding="utf-8") as f:
+                settings = json.load(f)
+        except (OSError, ValueError):
+            continue
+        pm = settings.get("ProfileManager", {}) if isinstance(settings, dict) else {}
+        for key in ("open_profile", "service_startup_profile", "resume_profile"):
+            entry = pm.get(key) or {}
+            if isinstance(entry, dict) and entry.get("enabled") and entry.get("name"):
+                return entry["name"]
+        auto = settings.get("AutoStart", {}) if isinstance(settings, dict) else {}
+        if isinstance(auto, dict) and auto.get("setprofile") and auto.get("profile"):
+            return auto["profile"]
+    return None
+
+
+def _rgb(value):
+    v = int(value)
+    return (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
+
+
+def _speed_ms(mode, default):
+    s = mode.get("speed")
+    if not s:
+        return default
+    s = int(s)
+    return s * 100 if s < 1000 else s  # OpenRGB-Logitech: Wert x 100 = ms
+
+
+def _brightness_pct(mode):
+    bmax = mode.get("brightness_max") or 0
+    b = mode.get("brightness")
+    if not bmax or b is None:
+        return 100
+    lo = mode.get("brightness_min") or 0
+    if bmax == lo:
+        return 100
+    return max(1, min(100, int(round(100.0 * (b - lo) / (bmax - lo)))))
+
+
+def _scale(color, pct):
+    if pct >= 100:
+        return color
+    return tuple(int(round(c * pct / 100.0)) for c in color)
+
+
+def _active_mode(ctrl):
+    modes = ctrl.get("modes") or []
+    am = ctrl.get("active_mode", 0)
+    if isinstance(am, int) and 0 <= am < len(modes):
+        return modes[am]
+    return {"name": "Direct"}
+
+
+def _per_led(ctrl):
+    leds = [l.get("name", "") if isinstance(l, dict) else str(l) for l in ctrl.get("leds") or []]
+    colors = ctrl.get("colors") or []
+    return [(leds[i], _rgb(colors[i])) for i in range(min(len(leds), len(colors)))]
+
+
+def _effect_from_mode_name(name):
+    n = name.lower()
+    if n == "off":
+        return "off"
+    if "cycle" in n or "spectrum" in n:
+        return "cycle"
+    if "breath" in n:
+        return "breathing"
+    if n in ("static", "direct"):
+        return "static"
+    return None  # Wave, Ripple usw. kann logi-rgb nicht
+
+
+def import_keyboard(ctrl, prof, notes):
+    mode = _active_mode(ctrl)
+    mname = mode.get("name", "Direct")
+    effect = _effect_from_mode_name(mname)
+    if effect is None:
+        notes.append("Tastatur: Effekt '%s' gibt es in logi-rgb nicht, uebernehme die Tastenfarben statisch" % mname)
+        effect = "static"
+    pct = _brightness_pct(mode)
+    leds = _per_led(ctrl)
+    mapped = {}
+    for name, color in leds:
+        key = OPENRGB_LED_NAMES.get(name)
+        if key:
+            mapped[key] = _scale(color, pct)
+    mode_color = _rgb(mode["colors"][0]) if mode.get("colors") else None
+
+    prof.kb_enabled = True
+    prof.kb_effect = effect
+    prof.kb_speed = _speed_ms(mode, prof.kb_speed)
+    prof.kb_layout = "us"
+    prof.kb_keys = []
+    prof.kb_logo = None
+
+    if effect in ("breathing", "cycle", "off"):
+        if mode_color:
+            prof.kb_color = mode_color
+        elif mapped:
+            prof.kb_color = _most_common([c for k, c in mapped.items() if k[0] == GRP_KEYS] or list(mapped.values()))
+        return
+
+    if mode_color and mode.get("color_mode") == MODE_COLORS_MODE_SPECIFIC:
+        prof.kb_color = _scale(mode_color, pct)
+        return
+
+    if not mapped:
+        notes.append("Tastatur: keine Tastenfarben im Profil gefunden")
+        return
+    base = _most_common([c for k, c in mapped.items() if k[0] == GRP_KEYS] or list(mapped.values()))
+    prof.kb_color = base
+    logo = mapped.get((GRP_LOGO, 0x01))
+    if logo and logo != base:
+        prof.kb_logo = logo
+    for key in sorted(mapped):
+        color = mapped[key]
+        if key == (GRP_LOGO, 0x01) or color == base:
+            continue
+        name = KEYMAP_REVERSE.get(key)
+        if name:
+            prof.kb_keys.append((name, color))
+
+
+def import_mouse(ctrl, prof, notes):
+    mode = _active_mode(ctrl)
+    mname = mode.get("name", "Direct")
+    effect = _effect_from_mode_name(mname)
+    if effect is None:
+        notes.append("Maus: Effekt '%s' gibt es in logi-rgb nicht, nehme statische Farbe" % mname)
+        effect = "static"
+    pct = _brightness_pct(mode)
+    leds = _per_led(ctrl)
+    by_name = dict((n.lower(), c) for n, c in leds)
+    primary = by_name.get("primary")
+    logo = by_name.get("logo")
+    if primary is None and leds:
+        primary = leds[0][1]
+    if logo is None and len(leds) > 1:
+        logo = leds[1][1]
+    if mode.get("colors") and mode.get("color_mode") == MODE_COLORS_MODE_SPECIFIC:
+        primary = logo = _rgb(mode["colors"][0])
+
+    prof.ms_enabled = True
+    prof.ms_effect = effect
+    prof.ms_speed = _speed_ms(mode, prof.ms_speed)
+    if effect == "static":
+        prof.ms_brightness = 100
+        primary = _scale(primary, pct) if primary else None
+        logo = _scale(logo, pct) if logo else None
+    else:
+        prof.ms_brightness = pct
+    if primary:
+        prof.ms_color = primary
+    prof.ms_logo = logo if logo and logo != primary else None
+
+
+def _most_common(colors):
+    counts = {}
+    for c in colors:
+        counts[c] = counts.get(c, 0) + 1
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def _hex(c):
+    return "%02x%02x%02x" % c
+
+
+def write_profile(prof, path, header):
+    lines = ["# /etc/logi-rgb.conf"]
+    lines += ["# " + h for h in header]
+    lines += [
+        "# Effekte: static | breathing | cycle | off    Farben: RRGGBB",
+        "# Hilfe zu allen Optionen: /usr/share/doc/logi-rgb/logi-rgb.conf.example",
+        "",
+        "[keyboard]",
+        "enabled = %s" % ("yes" if prof.kb_enabled else "no"),
+        "effect  = %s" % prof.kb_effect,
+        "color   = %s" % _hex(prof.kb_color),
+        "logo    = %s" % (_hex(prof.kb_logo) if prof.kb_logo else ""),
+        "speed   = %d" % prof.kb_speed,
+        "layout  = %s" % prof.kb_layout,
+        "startup = %s" % prof.kb_startup,
+        "",
+        "[keyboard.keys]",
+    ]
+    if prof.kb_layout == "us":
+        lines.append("# Tastennamen = Position auf US-Tastatur (z = deutsches Y, y = deutsches Z)")
+    for name, color in prof.kb_keys:
+        lines.append("%s = %s" % (name, _hex(color)))
+    lines += [
+        "",
+        "[mouse]",
+        "enabled    = %s" % ("yes" if prof.ms_enabled else "no"),
+        "effect     = %s" % prof.ms_effect,
+        "color      = %s" % _hex(prof.ms_color),
+        "logo       = %s" % (_hex(prof.ms_logo) if prof.ms_logo else ""),
+        "speed      = %d" % prof.ms_speed,
+        "brightness = %d" % prof.ms_brightness,
+        "",
+    ]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+SHIPPED_DEFAULTS = [
+    "/usr/share/logi-rgb/logi-rgb.conf",
+    "/usr/local/share/logi-rgb/logi-rgb.conf",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "logi-rgb.conf"),
+]
+
+
+def is_default_config(path):
+    """True, wenn die Datei fehlt oder noch die unveraenderte Vorlage ist."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return True
+    if DEFAULT_MARKER not in text:
+        return False
+    for shipped in SHIPPED_DEFAULTS:
+        if os.path.abspath(shipped) == os.path.abspath(path):
+            continue
+        try:
+            with open(shipped, encoding="utf-8") as f:
+                return f.read() == text
+        except OSError:
+            continue
+    return True
+
+
+def cmd_import(args):
+    import json
+    dirs = [args.dir] if args.dir else openrgb_config_dirs()
+    profiles = find_openrgb_profiles(dirs)
+
+    if args.list:
+        if not profiles:
+            log("Keine OpenRGB-Profile gefunden (gesucht in: %s)" % (", ".join(dirs) or "-"))
+        for p in profiles:
+            log("%-20s %s%s" % (p["name"], p["path"], "  (altes Format)" if p["kind"] == "orp" else ""))
+        return 0
+
+    if args.if_default and not is_default_config(args.output):
+        debug("%s ist bereits angepasst, kein automatischer Import" % args.output)
+        return 0
+
+    chosen = None
+    if args.profile and os.path.isfile(args.profile):
+        chosen = {"name": os.path.basename(args.profile), "path": args.profile,
+                  "kind": "orp" if ".orp" in args.profile else "json"}
+    else:
+        wanted = args.profile or find_autoload_profile(dirs)
+        jsons = [p for p in profiles if p["kind"] == "json"]
+        if wanted:
+            hits = [p for p in jsons if p["name"].lower() == wanted.lower()]
+            if not hits:
+                hits = [p for p in profiles if p["name"].lower() == wanted.lower()]
+            if hits:
+                chosen = max(hits, key=lambda p: p["mtime"])
+        elif len(jsons) == 1:
+            chosen = jsons[0]
+        if chosen is None:
+            if args.if_default:
+                return 0
+            if wanted:
+                log("OpenRGB-Profil '%s' nicht gefunden." % wanted)
+            else:
+                log("Bitte den Profilnamen angeben, z. B.: sudo logi-rgb import Hannes")
+            if profiles:
+                log("Gefundene Profile: " + ", ".join(sorted(set(p["name"] for p in profiles))))
+            else:
+                log("Gesucht in: %s" % (", ".join(dirs) or "keine OpenRGB-Ordner vorhanden"))
+            return 4
+
+    if chosen["kind"] == "orp":
+        log("'%s' ist ein altes OpenRGB-0.9-Profil (%s)." % (chosen["name"], chosen["path"]))
+        log("Einmal OpenRGB 1.x starten und wieder schliessen - es wandelt das Profil in")
+        log("profiles/%s.json um. Danach 'sudo logi-rgb import %s' erneut ausfuehren." % (chosen["name"], chosen["name"]))
+        return 4
+
+    with open(chosen["path"], encoding="utf-8") as f:
+        data = json.load(f)
+    customized = os.path.exists(args.output) and not is_default_config(args.output)
+    prof = load_profile(args.output) if customized else Profile()
+    if not customized:
+        # Geraete, die im Profil fehlen, nicht anfassen
+        prof.kb_enabled = prof.ms_enabled = False
+    notes, got = [], []
+    for ctrl in data.get("controllers") or []:
+        name = "%s %s" % (ctrl.get("name", ""), ctrl.get("display_name", ""))
+        up = name.upper()
+        if "G810" in up:
+            import_keyboard(ctrl, prof, notes)
+            got.append("G810")
+        elif "G502" in up:
+            import_mouse(ctrl, prof, notes)
+            got.append("G502")
+    if not got:
+        log("Im Profil '%s' ist weder eine G810 noch eine G502 gespeichert." % chosen["name"])
+        return 4
+
+    header = ["Importiert aus dem OpenRGB-Profil '%s'" % chosen["name"],
+              "Quelle: %s" % chosen["path"],
+              "Datum:  %s" % time.strftime("%Y-%m-%d %H:%M")]
+    if os.path.exists(args.output) and not is_default_config(args.output):
+        try:
+            import shutil
+            shutil.copy2(args.output, args.output + ".bak")
+        except OSError:
+            pass
+    try:
+        write_profile(prof, args.output, header)
+    except PermissionError:
+        log("Keine Schreibrechte fuer %s - bitte mit sudo ausfuehren." % args.output)
+        return 3
+    log("Profil '%s' uebernommen (%s) -> %s" % (chosen["name"], ", ".join(sorted(set(got))), args.output))
+    for n in notes:
+        log("  Hinweis: " + n)
+    if args.no_apply:
+        return 0
+    a = argparse.Namespace(config=args.output, device=None, settle=0.0, retries=2, color=None)
+    return cmd_apply(a)
+
+
+LOCK_PATH = "/run/lock/logi-rgb.lock"
+
+
+def acquire_lock():
+    for path in (LOCK_PATH, "/tmp/logi-rgb.lock"):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
+        except OSError:
+            continue
+    return None
+
+
+def cmd_apply(args, persist=False, transport_factory=HidrawTransport, sysfs=SYSFS_HIDRAW):
+    conf_path = args.config or "/etc/logi-rgb.conf"
+    if not getattr(args, "color", None) and transport_factory is HidrawTransport \
+            and is_default_config(conf_path):
+        # Noch nichts eingerichtet: OpenRGB-Autostart-Profil uebernehmen, sonst nichts anfassen
+        imp = argparse.Namespace(dir=None, list=False, if_default=True, profile=None,
+                                 output=conf_path, no_apply=True)
+        try:
+            cmd_import(imp)
+        except (OSError, ValueError) as e:
+            debug("automatischer Import fehlgeschlagen: %s" % e)
+        if is_default_config(conf_path):
+            log("Noch kein Profil eingerichtet - Beleuchtung bleibt unveraendert.")
+            log("OpenRGB-Profil uebernehmen:  sudo logi-rgb import Hannes")
+            log("oder Farben selbst eintragen in %s" % conf_path)
+            return 0
+    prof = load_profile(args.config)
+    if getattr(args, "color", None):
+        c = parse_color(args.color)
+        prof.kb_color = prof.ms_color = c
+        prof.kb_logo = prof.ms_logo = None
+        prof.kb_keys = []
+        prof.kb_effect = prof.ms_effect = "static"
+    if args.settle:
+        time.sleep(args.settle)
+    lock = acquire_lock() if transport_factory is HidrawTransport else None
+    try:
+        attempts = max(1, args.retries)
+        ok = errors = 0
+        for attempt in range(attempts):
+            cands = find_candidates(sysfs, args.device)
+            if args.device and not cands:
+                debug("%s ist kein unterstuetztes Geraet" % args.device)
+                return 0
+            errors = 0
+            for c in cands:
+                if c.kind == "keyboard" and not prof.kb_enabled:
+                    continue
+                if c.kind in ("mouse", "receiver") and not prof.ms_enabled:
+                    continue
+                try:
+                    devs, t = open_devices(c, transport_factory)
+                except OSError as e:
+                    log("%s: kann nicht geoeffnet werden (%s)" % (c.node, e))
+                    errors += 1
+                    continue
+                try:
+                    for d in devs:
+                        try:
+                            d.apply(prof, persist)
+                            ok += 1
+                            log("%s: %s -> Profil gesetzt%s" % (c.node, d.name, " und gespeichert" if persist else ""))
+                        except HidppError as e:
+                            errors += 1
+                            log("%s: %s -> Fehler: %s" % (c.node, d.name, e))
+                finally:
+                    t.close()
+            if errors == 0:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(1.0)
+        if ok == 0 and errors == 0 and not args.device:
+            log("Keine G810/G502 gefunden.")
+        return 1 if errors else 0
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def cmd_list(args, transport_factory=HidrawTransport, sysfs=SYSFS_HIDRAW):
+    cands = find_candidates(sysfs)
+    if not cands:
+        log("Keine unterstuetzten Logitech-Geraete gefunden.")
+        return 0
+    for c in cands:
+        label = KEYBOARD_PIDS.get(c.pid) or MOUSE_PIDS.get(c.pid) or RECEIVER_PIDS.get(c.pid)
+        log("%s  046d:%04x  %s  (%s)" % (c.node, c.pid, label, c.phys))
+        try:
+            devs, t = open_devices(c, transport_factory)
+        except OSError as e:
+            log("    kann nicht geoeffnet werden: %s" % e)
+            continue
+        try:
+            for d in devs:
+                feats = []
+                for fid in (FEAT_COLOR_LED_EFFECTS, FEAT_RGB_EFFECTS, FEAT_PER_KEY):
+                    try:
+                        idx = d.h.feature_index(fid)
+                    except HidppError:
+                        idx = 0
+                    if idx:
+                        feats.append("0x%04X@0x%02X" % (fid, idx))
+                log("    -> %s  [%s]" % (d.name, ", ".join(feats) or "keine RGB-Features gemeldet"))
+        finally:
+            t.close()
+    return 0
+
+
+def main(argv=None):
+    global VERBOSE
+    ap = argparse.ArgumentParser(
+        prog="logi-rgb",
+        description="Setzt das Beleuchtungsprofil fuer Logitech G810 und G502.")
+    ap.add_argument("-c", "--config", help="Konfigurationsdatei (Standard: /etc/logi-rgb.conf)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Pakete anzeigen")
+    ap.add_argument("--version", action="version", version="logi-rgb " + VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+
+    def common(p):
+        p.add_argument("--device", help="nur diesen hidraw-Knoten, z. B. /dev/hidraw3")
+        p.add_argument("--settle", type=float, default=0.0, help="vorher so viele Sekunden warten")
+        p.add_argument("--retries", type=int, default=3, help="Versuche bei Fehlern (Standard 3)")
+
+    common(sub.add_parser("apply", help="Profil anwenden (Standard)"))
+    common(sub.add_parser("save", help="Profil anwenden und im Geraet speichern (selten benutzen)"))
+    pt = sub.add_parser("test", help="alles in einer Farbe einfaerben, z. B. 'test ff0000'")
+    pt.add_argument("color")
+    common(pt)
+    sub.add_parser("list", help="erkannte Geraete anzeigen")
+    pi = sub.add_parser("import", help="OpenRGB-Profil uebernehmen, z. B. 'import Hannes'")
+    pi.add_argument("profile", nargs="?", help="Profilname oder Pfad zur .json-Datei")
+    pi.add_argument("-o", "--output", default="/etc/logi-rgb.conf", help="Ziel (Standard /etc/logi-rgb.conf)")
+    pi.add_argument("--dir", help="OpenRGB-Konfigurationsordner (Standard: alle Benutzer)")
+    pi.add_argument("--list", action="store_true", help="gefundene OpenRGB-Profile anzeigen")
+    pi.add_argument("--no-apply", action="store_true", help="nur Konfiguration schreiben")
+    pi.add_argument("--if-default", action="store_true", help=argparse.SUPPRESS)
+
+    args = ap.parse_args(argv)
+    VERBOSE = args.verbose
+    if args.cmd is None:
+        args.cmd, args.device, args.settle, args.retries = "apply", None, 0.0, 3
+    try:
+        if args.cmd == "list":
+            return cmd_list(args)
+        if args.cmd == "import":
+            return cmd_import(args)
+        if args.cmd == "save":
+            return cmd_apply(args, persist=True)
+        return cmd_apply(args)
+    except (ValueError, configparser.Error) as e:
+        log("Konfigurationsfehler: %s" % e)
+        return 2
+    except PermissionError:
+        log("Keine Berechtigung fuer /dev/hidraw* - mit sudo starten oder install.sh ausfuehren.")
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
