@@ -1235,15 +1235,19 @@ def is_default_config(path):
         return True
     if DEFAULT_MARKER not in text:
         return False
+    found = False
     for shipped in SHIPPED_DEFAULTS:
         if os.path.abspath(shipped) == os.path.abspath(path):
             continue
         try:
             with open(shipped, encoding="utf-8") as f:
-                return f.read() == text
+                found = True
+                if f.read() == text:
+                    return True
         except OSError:
             continue
-    return True
+    # Vorlage einer anderen Version (oder keine gefunden): Markierung entscheidet
+    return not found
 
 
 def cmd_import(args):

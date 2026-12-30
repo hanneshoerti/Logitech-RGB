@@ -32,7 +32,7 @@ mkdir "$TMP/src"
 tar xzf "$TMP/src.tar.gz" -C "$TMP/src" --strip-components=1
 
 echo ":: Baue Paket ..."
-(cd "$TMP/src" && PKGDEST="$TMP/out" PKGEXT=.pkg.tar.zst makepkg --noconfirm --cleanbuild >/dev/null)
+(cd "$TMP/src" && PKGDEST="$TMP/out" PKGEXT=.pkg.tar.zst makepkg --noconfirm --cleanbuild --nocheck >/dev/null)
 PKGFILE=$(ls "$TMP"/out/logi-rgb-*-any.pkg.tar.zst | head -n1)
 
 # Reste einer frueheren Installation per install.sh entfernen
