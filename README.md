@@ -17,10 +17,12 @@ Auf jedem Rechner im Terminal (funktioniert auch in der fish-Shell):
 curl -fsSL https://raw.githubusercontent.com/hanneshoerti/Logitech-RGB/main/cachyos-install.sh | sh
 ```
 
-Das Skript lädt das fertige Paket, installiert es mit `pacman`, räumt eine
+Das Skript lädt den aktuellen Stand von GitHub und baut daraus ein Paket
+(dauert ein paar Sekunden). Dann installiert es das Paket mit `pacman`, räumt eine
 eventuell vorhandene ältere Handinstallation (`install.sh`) auf und übernimmt
 dein OpenRGB-Profil **Hannes**. Für ein anderes Profil schreibst du dessen Namen ans Ende:
-`... | sh -s -- MeinProfil`.
+`... | sh -s -- MeinProfil`. Starte das Skript als normaler Benutzer, nach dem
+sudo-Passwort fragt es selbst.
 
 Für ein **Update** führst du denselben Befehl noch einmal aus. Deine Konfiguration bleibt dabei erhalten.
 
@@ -135,6 +137,6 @@ python3 -B tests/test_logi_rgb.py
 ```
 
 Die Tests simulieren die Geräte, man braucht also keine Hardware. Bei jedem
-Push auf `main` baut GitHub Actions das Paket und lädt es als Release `latest` hoch.
+Push auf `main` baut GitHub Actions zusätzlich das Paket und lädt es als Release `latest` hoch.
 
 Lizenz: GPL-2.0-or-later. Das Protokollwissen stammt aus OpenRGB, g810-led und libratbag.

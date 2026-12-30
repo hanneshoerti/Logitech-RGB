@@ -9,6 +9,7 @@ url="https://github.com/hanneshoerti/Logitech-RGB"
 license=('GPL-2.0-or-later')
 depends=('python' 'systemd')
 backup=('etc/logi-rgb.conf')
+options=('!strip' '!debug')
 install=packaging/arch/logi-rgb.install
 source=()
 sha256sums=()

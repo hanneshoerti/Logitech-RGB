@@ -8,24 +8,31 @@
 set -e
 
 REPO=hanneshoerti/Logitech-RGB
-PKG=logi-rgb-latest-any.pkg.tar.zst
 PROFILE=${1:-Hannes}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 command -v pacman >/dev/null 2>&1 || { echo "Kein pacman gefunden - dieses Skript ist fuer CachyOS/Arch."; exit 1; }
 
-echo ":: Lade logi-rgb ..."
-if ! curl -fL --progress-bar -o "$TMP/$PKG" "https://github.com/$REPO/releases/download/latest/$PKG"; then
-    # privates Repository: ueber die GitHub-CLI (gh auth login) laden
-    if command -v gh >/dev/null 2>&1 && gh release download latest -R "$REPO" -p "$PKG" -D "$TMP" --clobber; then
-        :
-    else
-        echo "Download fehlgeschlagen. Ist das Repository oeffentlich?"
-        echo "Sonst einmal 'sudo pacman -S github-cli && gh auth login' ausfuehren und erneut starten."
-        exit 1
-    fi
+[ "$(id -u)" -ne 0 ] || { echo "Bitte als normaler Benutzer starten (ohne sudo) - sudo wird bei Bedarf abgefragt."; exit 1; }
+
+# Benoetigte Werkzeuge (makepkg braucht fakeroot)
+for tool in fakeroot python; do
+    command -v "$tool" >/dev/null 2>&1 || NEED="$NEED $tool"
+done
+if [ -n "$NEED" ]; then
+    echo ":: Installiere:$NEED"
+    sudo pacman -S --needed --noconfirm $NEED
 fi
+
+echo ":: Lade logi-rgb ..."
+curl -fL --progress-bar -o "$TMP/src.tar.gz" "https://github.com/$REPO/archive/refs/heads/main.tar.gz"
+mkdir "$TMP/src"
+tar xzf "$TMP/src.tar.gz" -C "$TMP/src" --strip-components=1
+
+echo ":: Baue Paket ..."
+(cd "$TMP/src" && PKGDEST="$TMP/out" PKGEXT=.pkg.tar.zst makepkg --noconfirm --cleanbuild >/dev/null)
+PKGFILE=$(ls "$TMP"/out/logi-rgb-*-any.pkg.tar.zst | head -n1)
 
 # Reste einer frueheren Installation per install.sh entfernen
 if [ -e /usr/local/bin/logi-rgb ] || [ -e /etc/systemd/system/logi-rgb@.service ]; then
@@ -42,7 +49,7 @@ if ! pacman -Qq logi-rgb >/dev/null 2>&1 && [ -e /etc/logi-rgb.conf ]; then
 fi
 
 echo ":: Installiere Paket ..."
-sudo pacman -U --noconfirm "$TMP/$PKG"
+sudo pacman -U --noconfirm "$PKGFILE"
 
 if cmp -s /etc/logi-rgb.conf /usr/share/logi-rgb/logi-rgb.conf \
    || grep -q "Importiert aus dem OpenRGB-Profil" /etc/logi-rgb.conf 2>/dev/null; then
