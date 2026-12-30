@@ -12,10 +12,9 @@ _hinweis() {
 
 post_install() {
     udevadm control --reload-rules 2>/dev/null || true
-    echo ":: logi-rgb: Profil wird jetzt angewendet ..."
+    echo ":: logi-rgb: Profil Hannes wird jetzt angewendet ..."
     /usr/bin/logi-rgb apply || true
-    echo ":: OpenRGB-Profil uebernehmen:  sudo logi-rgb import Hannes"
-    echo ":: Profile anzeigen:            logi-rgb import --list"
+    echo ":: Profil anpassen: /etc/logi-rgb.conf  (danach: sudo logi-rgb apply)"
     _hinweis
 }
 

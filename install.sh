@@ -33,12 +33,17 @@ command -v python3 >/dev/null 2>&1 || { echo "python3 fehlt - bitte zuerst insta
 install -m 0755 "$HERE/logi-rgb" "$BIN"
 install -m 0644 "$HERE/70-logi-rgb.rules" "$RULES"
 install -Dm 0644 "$HERE/logi-rgb.conf" "$SHARE/logi-rgb.conf"
+install -Dm 0644 "$HERE/logi-rgb.conf.example" "$SHARE/logi-rgb.conf.example"
 for unit in logi-rgb@.service logi-rgb-resume.service; do
     sed "s|/usr/bin/logi-rgb|$BIN|" "$HERE/$unit" > "$UNIT_DIR/$unit"
     chmod 0644 "$UNIT_DIR/$unit"
 done
 
-if [ -e "$CONF" ]; then
+if [ -e "$CONF" ] && grep -q "dein Standardprofil fuer G810 und G502\|logi-rgb-standardkonfiguration" "$CONF"; then
+    mv "$CONF" "$CONF.alt"
+    install -m 0644 "$HERE/logi-rgb.conf" "$CONF"
+    echo "Alte Vorlage ersetzt durch Profil Hannes (Sicherung: $CONF.alt)"
+elif [ -e "$CONF" ]; then
     echo "Vorhandene $CONF bleibt unveraendert."
 else
     install -m 0644 "$HERE/logi-rgb.conf" "$CONF"
@@ -67,5 +72,4 @@ echo
 echo "Profil jetzt anwenden:"
 "$BIN" apply || true
 echo
-echo "OpenRGB-Profil uebernehmen:  sudo logi-rgb import Hannes"
 echo "Fertig. Ab jetzt wird das Profil bei jedem Umschalten am KVM automatisch gesetzt."

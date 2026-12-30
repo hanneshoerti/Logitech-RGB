@@ -332,9 +332,7 @@ class TestProtocol(unittest.TestCase):
 
     def test_shipped_config_parses(self):
         p = L.load_profile(os.path.join(HERE, "..", "logi-rgb.conf"))
-        self.assertEqual(p.kb_color, (0, 160, 255))
-        self.assertIsNone(p.kb_logo)
-        self.assertEqual(p.kb_keys, [])
+        self.assertEqual((p.kb_color, p.kb_logo), ((255, 0, 0), (0, 255, 0)))
 
 
 def orgb(r, g, b):
@@ -390,8 +388,11 @@ class TestImport(unittest.TestCase):
         self.assertEqual(self.run_import("hannes"), 0)
         p = L.load_profile(self.out)
         self.assertEqual((p.kb_effect, p.kb_color, p.kb_logo, p.kb_layout), ("static", (255, 0, 0), (255, 255, 255), "us"))
-        self.assertEqual(sorted(p.kb_keys), sorted([("a", (0, 255, 0)), ("d", (0, 255, 0)), ("s", (0, 255, 0)),
-                                                    ("w", (0, 255, 0)), ("mute", (0, 0, 255))]))
+        resolved = {}
+        for name, color in p.kb_keys:
+            for key in L.resolve_keys(name, p.kb_layout):
+                resolved[key] = color
+        self.assertEqual(resolved, {L.KEYMAP[k]: (0, 255, 0) for k in "wasd"} | {L.KEYMAP["mute"]: (0, 0, 255)})
         self.assertEqual((p.ms_enabled, p.ms_effect, p.ms_color, p.ms_logo), (True, "static", (255, 0, 0), (255, 255, 255)))
         self.assertFalse(L.is_default_config(self.out))
 
@@ -451,7 +452,7 @@ class TestImport(unittest.TestCase):
         self.assertEqual(L.load_profile(self.out).kb_color, (0x12, 0x34, 0x56))
 
     def test_default_template_is_detected(self):
-        shutil.copy(os.path.join(HERE, "..", "logi-rgb.conf"), self.out)
+        shutil.copy(os.path.join(HERE, "..", "logi-rgb.conf.example"), self.out)
         self.assertTrue(L.is_default_config(self.out))
         with open(self.out, "a") as f:
             f.write("\n# geaendert\n")
@@ -463,6 +464,60 @@ class TestImport(unittest.TestCase):
 
     def test_unknown_profile(self):
         self.assertEqual(self.run_import("Gibtsnicht"), 4)
+
+
+class TestHannesProfile(unittest.TestCase):
+    """Die mitgelieferte logi-rgb.conf muss genau das OpenRGB-Profil Hannes.orp ergeben."""
+
+    FIXTURE = os.path.join(HERE, "fixtures", "Hannes.orp")
+
+    def drive(self, conf):
+        kb, ms = make_g810(), make_g502()
+        sysfs = SysfsFixture()
+        try:
+            sysfs.add("hidraw1", 0xC337, DESC_G810_HIDPP)
+            sysfs.add("hidraw4", 0xC332, DESC_MOUSE_HIDPP)
+            devs = {"/dev/hidraw1": kb, "/dev/hidraw4": ms}
+            rc = L.cmd_apply(args(config=conf), transport_factory=lambda p: devs[p], sysfs=sysfs.root)
+        finally:
+            sysfs.cleanup()
+        self.assertEqual(rc, 0)
+        return kb, ms
+
+    def test_orp_parser(self):
+        ctrls = L.parse_openrgb_orp(self.FIXTURE)
+        self.assertEqual([c["name"] for c in ctrls], ["Logitech G810 Orion Spectrum", "Tunable RGB Gaming Mouse G502"])
+        kb = ctrls[0]
+        self.assertEqual(kb["modes"][kb["active_mode"]]["name"], "Direct")
+        self.assertEqual(len(kb["leds"]), 117)
+        self.assertEqual(len(kb["colors"]), 117)
+
+    def test_shipped_config_equals_profile(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            imported = os.path.join(tmp, "imported.conf")
+            a = types.SimpleNamespace(dir=tmp, list=False, if_default=False, profile=self.FIXTURE,
+                                      output=imported, no_apply=True)
+            self.assertEqual(L.cmd_import(a), 0)
+            kb1, ms1 = self.drive(imported)
+            kb2, ms2 = self.drive(os.path.join(HERE, "..", "logi-rgb.conf"))
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(kb1.keys, kb2.keys)
+        self.assertEqual(kb1.zone_effects, kb2.zone_effects)
+        self.assertEqual(ms1.zone_effects, ms2.zone_effects)
+        # Stichproben gegen das Original
+        self.assertEqual(kb2.keys[L.KEYMAP["w"]], (0, 0, 255))
+        self.assertEqual(kb2.keys[L.KEYMAP["e"]], (0, 255, 0))
+        self.assertEqual(kb2.keys[L.KEYMAP["5"]], (255, 255, 0))
+        self.assertEqual(kb2.keys[L.KEYMAP["space"]], (255, 0, 0))
+        self.assertEqual(kb2.keys[L.KEYMAP["logo"]], (0, 255, 0))
+        self.assertEqual(ms2.zone_effects[0][1][:3], bytes([255, 0, 0]))   # Hauptzone rot
+        self.assertEqual(ms2.zone_effects[1][1][:3], bytes([0, 255, 0]))   # Logo gruen
+
+    def test_example_template_parses(self):
+        p = L.load_profile(os.path.join(HERE, "..", "logi-rgb.conf.example"))
+        self.assertEqual(p.kb_color, (0, 160, 255))
 
 
 if __name__ == "__main__":

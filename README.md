@@ -1,13 +1,16 @@
 # logi-rgb
 
 Ein kleiner Ersatz für OpenRGB, der nur zwei Geräte steuert: die
-**Logitech G810 Orion Spectrum** und die **Logitech G502**. Er setzt dein
-Beleuchtungsprofil, zum Beispiel dein OpenRGB-Profil „Hannes“, und zwar
-automatisch bei jedem Umschalten am KVM-Switch, beim Systemstart und nach dem Standby.
+**Logitech G810 Orion Spectrum** und die **Logitech G502**. Er setzt das Profil
+**„Hannes“**, und zwar automatisch bei jedem Umschalten am KVM-Switch, beim
+Systemstart und nach dem Standby.
 
+- Das Profil „Hannes“ ist eingebaut. Es wurde aus `Hannes.orp` übernommen:
+  - G810: WASD, F-Tasten, Pfeile, Druck/Rollen/Pause und Medien vor/zurück blau;
+    Buchstaben, Logo und Statusleuchten grün; Zahlen und Ziffernblock gelb; alles andere rot.
+  - G502: Hauptzone rot, Logo grün.
 - Eine einzige Python-Datei, ohne Abhängigkeiten: kein OpenRGB, kein hidapi, kein Qt.
-- Übernimmt vorhandene OpenRGB-Profile mit `logi-rgb import Hannes`.
-- Färbt nichts um, solange kein Profil eingerichtet ist.
+- Andere OpenRGB-Profile übernimmst du bei Bedarf mit `logi-rgb import`, auch im alten `.orp`-Format.
 
 ## Installation auf CachyOS / Arch
 
@@ -19,10 +22,8 @@ curl -fsSL https://raw.githubusercontent.com/hanneshoerti/Logitech-RGB/main/cach
 
 Das Skript lädt den aktuellen Stand von GitHub und baut daraus ein Paket
 (dauert ein paar Sekunden). Dann installiert es das Paket mit `pacman`, räumt eine
-eventuell vorhandene ältere Handinstallation (`install.sh`) auf und übernimmt
-dein OpenRGB-Profil **Hannes**. Für ein anderes Profil schreibst du dessen Namen ans Ende:
-`... | sh -s -- MeinProfil`. Starte das Skript als normaler Benutzer, nach dem
-sudo-Passwort fragt es selbst.
+eventuell vorhandene ältere Installation auf und setzt das Profil **Hannes**.
+Starte das Skript als normaler Benutzer, nach dem sudo-Passwort fragt es selbst.
 
 Für ein **Update** führst du denselben Befehl noch einmal aus. Deine Konfiguration bleibt dabei erhalten.
 
@@ -32,7 +33,6 @@ Alternativ kannst du das Paket selbst bauen:
 git clone https://github.com/hanneshoerti/Logitech-RGB.git
 cd Logitech-RGB
 makepkg -si
-sudo logi-rgb import Hannes
 ```
 
 Entfernen: `sudo pacman -R logi-rgb`
@@ -46,14 +46,13 @@ Entfernen: `sudo pacman -R logi-rgb`
 git clone https://github.com/hanneshoerti/Logitech-RGB.git
 cd Logitech-RGB
 sudo ./install.sh
-sudo logi-rgb import Hannes
 ```
 
 ## Bedienung
 
 ```sh
 logi-rgb import --list       # zeigt alle gefundenen OpenRGB-Profile
-sudo logi-rgb import Hannes  # übernimmt ein Profil nach /etc/logi-rgb.conf und setzt es sofort
+sudo logi-rgb import NAME    # übernimmt ein OpenRGB-Profil nach /etc/logi-rgb.conf
 logi-rgb list                # zeigt die erkannten Geräte
 logi-rgb apply               # setzt das Profil erneut (macht udev automatisch)
 logi-rgb -v apply            # dasselbe, zeigt alle Pakete (Fehlersuche)
@@ -61,22 +60,23 @@ logi-rgb test ff0000         # färbt zum Test alles rot
 sudo logi-rgb save           # speichert das Profil zusätzlich im Gerät (selten benutzen)
 ```
 
-### Das Profil auf alle Rechner bringen
+### Profil ändern
 
-`import` sucht die OpenRGB-Profile aller Benutzer:
-`~/.config/OpenRGB/profiles/*.json` und die Flatpak-Variante.
-Wenn das Profil „Hannes“ nur auf einem Rechner liegt, importierst du es dort
-und kopierst `/etc/logi-rgb.conf` auf die anderen Rechner. Danach dort `sudo logi-rgb apply` ausführen.
+Das Profil steht in `/etc/logi-rgb.conf`. Wenn du es für **alle Rechner** ändern
+willst, änderst du `logi-rgb.conf` hier im Repository und führst auf jedem Rechner
+den Installationsbefehl erneut aus.
 
-Was der Import übernimmt:
-- **Farben jeder einzelnen Taste**, das Logo, die Statusleuchten und die Medientasten.
-  Die häufigste Farbe wird zur Grundfarbe, die übrigen Tasten stehen einzeln in `[keyboard.keys]`.
-- Bei der Maus die Hauptfarbe und die Logofarbe.
-- Die Effekte `Static`, `Direct`, `Breathing`, `Spectrum Cycle` und `Off` samt Geschwindigkeit und Helligkeit.
-- Wellen- und Ripple-Effekte gibt es in logi-rgb nicht. Dann übernimmt der Import die Tastenfarben statisch und gibt einen Hinweis aus.
+Ein OpenRGB-Profil übernehmen (`.json` aus OpenRGB 1.x oder `.orp` aus älteren Versionen):
 
-Profile im alten OpenRGB-0.9-Format (`.orp`) liest logi-rgb nicht direkt.
-Starte OpenRGB 1.x einmal, dann wandelt es sie in `.json` um.
+```sh
+sudo logi-rgb import /pfad/zu/Profil.orp
+sudo logi-rgb import MeinProfil      # sucht in ~/.config/OpenRGB aller Benutzer
+```
+
+Der Import übernimmt die Farben jeder einzelnen Taste, das Logo, die Statusleuchten,
+die Medientasten und die beiden Zonen der Maus. Auch die Effekte `Static`, `Direct`,
+`Breathing`, `Spectrum Cycle` und `Off` übernimmt er. Wellen- und Ripple-Effekte gibt
+es in logi-rgb nicht. Dann übernimmt der Import die Tastenfarben statisch.
 
 ## Konfiguration von Hand
 

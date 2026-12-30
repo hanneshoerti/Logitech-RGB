@@ -1,7 +1,7 @@
 # Maintainer: hanneshoerti
 # Baut das Paket aus diesem Verzeichnis:  makepkg -si
 pkgname=logi-rgb
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Beleuchtungsprofil fuer Logitech G810 und G502 setzen - klein, ohne OpenRGB, KVM-tauglich"
 arch=('any')
@@ -24,7 +24,7 @@ package() {
     install -Dm755 logi-rgb                "$pkgdir/usr/bin/logi-rgb"
     install -Dm644 logi-rgb.conf           "$pkgdir/etc/logi-rgb.conf"
     install -Dm644 logi-rgb.conf           "$pkgdir/usr/share/logi-rgb/logi-rgb.conf"
-    install -Dm644 logi-rgb.conf           "$pkgdir/usr/share/doc/logi-rgb/logi-rgb.conf.example"
+    install -Dm644 logi-rgb.conf.example   "$pkgdir/usr/share/doc/logi-rgb/logi-rgb.conf.example"
     install -Dm644 README.md               "$pkgdir/usr/share/doc/logi-rgb/README.md"
     install -Dm644 70-logi-rgb.rules       "$pkgdir/usr/lib/udev/rules.d/70-logi-rgb.rules"
     install -Dm644 logi-rgb@.service       "$pkgdir/usr/lib/systemd/system/logi-rgb@.service"

@@ -3,12 +3,13 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/hanneshoerti/Logitech-RGB/main/cachyos-install.sh | sh
 #
-# Anderes OpenRGB-Profil als "Hannes" uebernehmen:
+# Das Profil "Hannes" ist eingebaut. Statt dessen ein OpenRGB-Profil von
+# diesem Rechner uebernehmen:
 #   curl -fsSL .../cachyos-install.sh | sh -s -- MeinProfil
 set -e
 
 REPO=hanneshoerti/Logitech-RGB
-PROFILE=${1:-Hannes}
+PROFILE=$1
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -51,20 +52,18 @@ fi
 echo ":: Installiere Paket ..."
 sudo pacman -U --noconfirm "$PKGFILE"
 
-if cmp -s /etc/logi-rgb.conf /usr/share/logi-rgb/logi-rgb.conf \
-   || grep -q "Importiert aus dem OpenRGB-Profil" /etc/logi-rgb.conf 2>/dev/null; then
+# Fruehere Vorlagen/Importe durch das eingebaute Profil ersetzen
+if grep -q "logi-rgb-standardkonfiguration\|dein Standardprofil fuer G810 und G502\|Importiert aus dem OpenRGB-Profil" /etc/logi-rgb.conf 2>/dev/null; then
+    sudo cp /etc/logi-rgb.conf /etc/logi-rgb.conf.alt
+    sudo cp /usr/share/logi-rgb/logi-rgb.conf /etc/logi-rgb.conf
+fi
+sudo rm -f /etc/logi-rgb.conf.pacnew
+
+if [ -n "$PROFILE" ]; then
     echo ":: Uebernehme OpenRGB-Profil '$PROFILE' ..."
-    if ! sudo logi-rgb import "$PROFILE"; then
-        echo
-        echo "Das Profil '$PROFILE' gibt es auf diesem Rechner nicht."
-        echo "Entweder die fertige Datei von einem anderen Rechner kopieren:"
-        echo "    scp ANDERER-RECHNER:/etc/logi-rgb.conf /tmp/ && sudo cp /tmp/logi-rgb.conf /etc/"
-        echo "    sudo logi-rgb apply"
-        echo "oder ein anderes Profil waehlen:  logi-rgb import --list"
-    fi
+    sudo logi-rgb import "$PROFILE" || echo "Profil '$PROFILE' nicht gefunden - eingebautes Profil bleibt aktiv."
 else
-    echo ":: /etc/logi-rgb.conf ist schon eingerichtet und bleibt so."
-    echo "   Neu aus OpenRGB uebernehmen:  sudo logi-rgb import $PROFILE"
+    echo ":: Setze Profil Hannes ..."
     sudo logi-rgb apply || true
 fi
 

@@ -1,8 +1,8 @@
 name: CachyOS-Paket bauen
 
+# Nur von Hand starten (Actions -> CachyOS-Paket bauen -> Run workflow).
+# Der Installer baut das Paket ohnehin selbst auf dem Rechner.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

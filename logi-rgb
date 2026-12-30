@@ -28,7 +28,7 @@ import select
 import sys
 import time
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 LOGITECH_VID = 0x046D
 
@@ -160,7 +160,16 @@ KEY_GROUPS = {
 
 
 def resolve_keys(name, layout):
-    """Liefert Liste von (gruppe, code) fuer einen Tasten- oder Gruppennamen."""
+    """Liefert Liste von (gruppe, code) fuer Tasten-/Gruppennamen.
+
+    Mehrere Namen durch Komma oder Leerzeichen getrennt: "w, a, s, d".
+    """
+    parts = [x for x in name.replace(",", " ").split() if x]
+    if len(parts) > 1:
+        out = []
+        for part in parts:
+            out.extend(resolve_keys(part, layout))
+        return out
     n = name.strip().lower()
     if n in KEY_GROUPS:
         out = []
@@ -853,6 +862,131 @@ def openrgb_config_dirs():
     return dirs
 
 
+def parse_openrgb_orp(path):
+    """Liest ein altes OpenRGB-Profil (.orp, Profilversion 1-5).
+
+    Liefert eine Liste von Controllern im selben Aufbau wie die JSON-Profile
+    von OpenRGB 1.x (name, active_mode, modes, leds, colors).
+    Aufbau wie RGBController::SetDeviceDescription in OpenRGB.
+    """
+    import struct
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 20 or not data.startswith(b"OPENRGB_PROFILE\x00"):
+        raise ValueError("%s ist kein OpenRGB-Profil" % path)
+    version = struct.unpack_from("<I", data, 16)[0]
+    if version == 1:
+        version = 0
+    if version > 5:
+        raise ValueError("unbekannte Profilversion %d" % version)
+
+    controllers = []
+    off = 20
+    while off + 4 <= len(data):
+        size = struct.unpack_from("<I", data, off)[0]
+        if size < 8 or off + size > len(data):
+            raise ValueError("Profil beschaedigt (Controller bei Byte %d)" % off)
+        controllers.append(_parse_orp_controller(data[off + 4: off + size], version))
+        off += size
+    return controllers
+
+
+class _OrpReader(object):
+    def __init__(self, buf):
+        self.buf = buf
+        self.pos = 0
+
+    def u16(self):
+        import struct
+        v = struct.unpack_from("<H", self.buf, self.pos)[0]
+        self.pos += 2
+        return v
+
+    def u32(self):
+        import struct
+        v = struct.unpack_from("<I", self.buf, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def i32(self):
+        import struct
+        v = struct.unpack_from("<i", self.buf, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def string(self):
+        n = self.u16()
+        raw = self.buf[self.pos: self.pos + n]
+        self.pos += n
+        return raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+
+
+def _parse_orp_mode(r, version):
+    m = {"name": r.string()}
+    if version < 6:
+        m["value"] = r.i32()
+    m["flags"] = r.u32()
+    m["speed_min"] = r.u32()
+    m["speed_max"] = r.u32()
+    if version >= 3:
+        m["brightness_min"] = r.u32()
+        m["brightness_max"] = r.u32()
+    m["colors_min"] = r.u32()
+    m["colors_max"] = r.u32()
+    m["speed"] = r.u32()
+    if version >= 3:
+        m["brightness"] = r.u32()
+    m["direction"] = r.u32()
+    m["color_mode"] = r.u32()
+    m["colors"] = [r.u32() for _ in range(r.u16())]
+    return m
+
+
+def _parse_orp_matrix(r):
+    h, w = r.u32(), r.u32()
+    r.pos += 4 * h * w
+
+
+def _parse_orp_zone(r, version):
+    z = {"name": r.string(), "type": r.i32()}
+    z["leds_min"], z["leds_max"], z["leds_count"] = r.u32(), r.u32(), r.u32()
+    if r.u16() > 0:
+        _parse_orp_matrix(r)
+    if version >= 4:
+        for _ in range(r.u16()):
+            r.string()
+            r.i32()
+            r.u32()
+            r.u32()
+    if version >= 5:
+        z["flags"] = r.u32()
+    return z
+
+
+def _parse_orp_controller(buf, version):
+    r = _OrpReader(buf)
+    c = {"type": r.i32(), "name": r.string()}
+    if version >= 1:
+        c["vendor"] = r.string()
+    c["description"] = r.string()
+    c["version"] = r.string()
+    c["serial"] = r.string()
+    c["location"] = r.string()
+    n_modes = r.u16()
+    c["active_mode"] = r.i32()
+    c["modes"] = [_parse_orp_mode(r, version) for _ in range(n_modes)]
+    c["zones"] = [_parse_orp_zone(r, version) for _ in range(r.u16())]
+    leds = []
+    for _ in range(r.u16()):
+        name = r.string()
+        if version < 6:
+            r.u32()
+        leds.append({"name": name})
+    c["leds"] = leds
+    c["colors"] = [r.u32() for _ in range(r.u16())]
+    return c
+
+
 def find_openrgb_profiles(dirs):
     """Liste von dict(name, path, kind, mtime)."""
     import json
@@ -1008,9 +1142,8 @@ def import_mouse(ctrl, prof, notes):
         effect = "static"
     pct = _brightness_pct(mode)
     leds = _per_led(ctrl)
-    by_name = dict((n.lower(), c) for n, c in leds)
-    primary = by_name.get("primary")
-    logo = by_name.get("logo")
+    primary = next((c for n, c in leds if "primary" in n.lower()), None)
+    logo = next((c for n, c in leds if "logo" in n.lower()), None)
     if primary is None and leds:
         primary = leds[0][1]
     if logo is None and len(leds) > 1:
@@ -1063,8 +1196,11 @@ def write_profile(prof, path, header):
     ]
     if prof.kb_layout == "us":
         lines.append("# Tastennamen = Position auf US-Tastatur (z = deutsches Y, y = deutsches Z)")
+    by_color = {}
     for name, color in prof.kb_keys:
-        lines.append("%s = %s" % (name, _hex(color)))
+        by_color.setdefault(color, []).append(name)
+    for color, names in by_color.items():
+        lines.append("%s = %s" % (", ".join(names), _hex(color)))
     lines += [
         "",
         "[mouse]",
@@ -1083,10 +1219,10 @@ def write_profile(prof, path, header):
     os.replace(tmp, path)
 
 
-SHIPPED_DEFAULTS = [
-    "/usr/share/logi-rgb/logi-rgb.conf",
-    "/usr/local/share/logi-rgb/logi-rgb.conf",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "logi-rgb.conf"),
+SHIPPED_DEFAULTS = [  # leere Vorlage (mit DEFAULT_MARKER)
+    "/usr/share/doc/logi-rgb/logi-rgb.conf.example",
+    "/usr/local/share/logi-rgb/logi-rgb.conf.example",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "logi-rgb.conf.example"),
 ]
 
 
@@ -1128,7 +1264,7 @@ def cmd_import(args):
 
     chosen = None
     if args.profile and os.path.isfile(args.profile):
-        chosen = {"name": os.path.basename(args.profile), "path": args.profile,
+        chosen = {"name": os.path.basename(args.profile).split(".")[0], "path": args.profile,
                   "kind": "orp" if ".orp" in args.profile else "json"}
     else:
         wanted = args.profile or find_autoload_profile(dirs)
@@ -1155,13 +1291,14 @@ def cmd_import(args):
             return 4
 
     if chosen["kind"] == "orp":
-        log("'%s' ist ein altes OpenRGB-0.9-Profil (%s)." % (chosen["name"], chosen["path"]))
-        log("Einmal OpenRGB 1.x starten und wieder schliessen - es wandelt das Profil in")
-        log("profiles/%s.json um. Danach 'sudo logi-rgb import %s' erneut ausfuehren." % (chosen["name"], chosen["name"]))
-        return 4
-
-    with open(chosen["path"], encoding="utf-8") as f:
-        data = json.load(f)
+        try:
+            data = {"controllers": parse_openrgb_orp(chosen["path"])}
+        except (ValueError, IndexError) as e:
+            log("Profil '%s' konnte nicht gelesen werden: %s" % (chosen["path"], e))
+            return 4
+    else:
+        with open(chosen["path"], encoding="utf-8") as f:
+            data = json.load(f)
     customized = os.path.exists(args.output) and not is_default_config(args.output)
     prof = load_profile(args.output) if customized else Profile()
     if not customized:
